@@ -17,7 +17,7 @@ BLUE_CHIPS = [
     "GS", "RTX", "INTC", "AMAT", "LRCX", "MU", "HON", "BKNG", "LOW", "UNP",
     "T", "VZ", "NEE", "BLK", "SYK", "PFE", "C", "SCHW", "DE", "ELV",
     "TJX", "VRTX", "REGN", "BSX", "ADI", "KLAC", "PANW", "CRWD", "SNPS", "CDNS",
-    "MDLZ", "GILD", "CB", "MMC", "SO", "DUK", "PLD", "CME", "ICE", "CL",
+    "MDLZ", "GILD", "CB", "MRSH", "SO", "DUK", "PLD", "CME", "ICE", "CL",
     "MO", "BMY", "SLB", "EOG", "NKE", "SBUX", "TGT", "F", "GM", "DAL"
 ]
 
@@ -26,10 +26,8 @@ MIN_DROP_PCT = -2.0          # Stock must be down at least 2.0%
 MIN_OPTION_OI = 5000         # Minimum total Open Interest across near-term chain
 MAX_ATM_SPREAD_PCT = 0.08    # Max 8% bid-ask spread on ATM strike
 
-
 def get_beaten_down_liquid_stocks():
     candidates = []
-    # Batch download recent price data for speed
     data = yf.download(BLUE_CHIPS, period="5d", interval="1d", group_by="ticker", progress=False)
 
     for ticker in BLUE_CHIPS:
@@ -45,13 +43,11 @@ def get_beaten_down_liquid_stocks():
             if pct_change > MIN_DROP_PCT:
                 continue
 
-            # Check Options Liquidity
             tk = yf.Ticker(ticker)
             expirations = tk.options
             if not expirations:
                 continue
 
-            # Inspect nearest expiration (or second nearest if 0DTE)
             target_exp = expirations[1] if len(expirations) > 1 else expirations[0]
             chain = tk.option_chain(target_exp)
             puts = chain.puts
@@ -63,7 +59,6 @@ def get_beaten_down_liquid_stocks():
             if total_oi < MIN_OPTION_OI:
                 continue
 
-            # Check ATM Put Bid-Ask Spread
             puts["dist"] = (puts["strike"] - curr_price).abs()
             atm_put = puts.sort_values("dist").iloc[0]
             bid = float(atm_put["bid"] or 0)
@@ -84,10 +79,8 @@ def get_beaten_down_liquid_stocks():
         except Exception:
             continue
 
-    # Sort biggest drops first and cap at top 12 to respect Finnhub rate limits
     candidates.sort(key=lambda x: x["pct_change"])
     return candidates[:12]
-
 
 def fetch_recent_news(ticker, finnhub_key):
     now = datetime.now(timezone.utc)
@@ -99,13 +92,16 @@ def fetch_recent_news(ticker, finnhub_key):
         "to": now.strftime("%Y-%m-%d"),
         "token": finnhub_key
     }
-    resp = requests.get(url, params=params, timeout=10)
-    if resp.status_code != 200:
+    try:
+        resp = requests.get(url, params=params, timeout=10)
+        if resp.status_code != 200:
+            return []
+        articles = resp.json()
+        if not isinstance(articles, list):
+            return []
+        return [f"- {a.get('headline', '')}: {a.get('summary', '')[:180]}" for a in articles[:8]]
+    except Exception:
         return []
-    articles = resp.json()
-    headlines = [f"- {a.get('headline', '')}: {a.get('summary', '')[:180]}" for a in articles[:8]]
-    return headlines
-
 
 def analyze_with_gemini(candidates_with_news, gemini_key):
     client = genai.Client(api_key=gemini_key)
@@ -146,7 +142,6 @@ CANDIDATES DATA:
     )
     return response.text
 
-
 def send_telegram(message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
@@ -154,7 +149,6 @@ def send_telegram(message):
         return
     url = f"https://telegram.org{token}/sendMessage"
     requests.post(url, json={"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}, timeout=10)
-
 
 def send_email(message):
     sender = os.environ.get("GMAIL_ADDRESS")
@@ -172,7 +166,6 @@ def send_email(message):
         server.login(sender, app_password)
         server.send_message(msg)
 
-
 def main():
     finnhub_key = os.environ["FINNHUB_API_KEY"]
     gemini_key = os.environ["GEMINI_API_KEY"]
@@ -181,15 +174,15 @@ def main():
     if not candidates:
         report = "No blue-chip stocks met the >=2.0% drop and options liquidity criteria today."
     else:
+        print(f"Found {len(candidates)} beaten-down liquid candidates: {[c['ticker'] for c in candidates]}")
         for c in candidates:
             c["news"] = fetch_recent_news(c["ticker"], finnhub_key)
-            time.sleep(0.25)  # Stay safely within Finnhub free rate limits
+            time.sleep(0.25)
         report = analyze_with_gemini(candidates, gemini_key)
 
     print(report)
     send_telegram(report)
     send_email(report)
-
 
 if __name__ == "__main__":
     main()
