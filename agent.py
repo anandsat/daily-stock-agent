@@ -85,7 +85,7 @@ def get_beaten_down_liquid_stocks():
 def fetch_recent_news(ticker, finnhub_key):
     now = datetime.now(timezone.utc)
     yesterday = now - timedelta(hours=28)
-    url = "https://finnhub.io"
+    url = "https://finnhub.io" + "/api/v1/company-news"
     params = {
         "symbol": ticker,
         "from": yesterday.strftime("%Y-%m-%d"),
@@ -162,7 +162,7 @@ def send_email(message):
     msg["From"] = sender
     msg["To"] = recipient
 
-    with smtplib.SMTP_SSL("gmail.com", 465) as server:
+    with smtplib.SMTP_SSL("gmail.com", + "gmail.com", 465) as server:
         server.login(sender, app_password)
         server.send_message(msg)
 
