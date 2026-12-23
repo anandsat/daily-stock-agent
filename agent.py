@@ -1,4 +1,5 @@
 import os
+import math
 import time
 import smtplib
 from email.mime.text import MIMEText
@@ -25,8 +26,19 @@ BLUE_CHIPS = [
 MIN_DROP_PCT = -5.0          # Stock must be down at least 5.0%
 MIN_DTE = 10                 # Minimum Days to Expiration
 MAX_DTE = 30                 # Maximum Days to Expiration
+TARGET_DELTA = -0.20         # Target Put Delta (~ -0.20)
+RISK_FREE_RATE = 0.0425      # ~4.25% annualized risk-free rate for Black-Scholes
 MIN_OPTION_OI = 5000         # Minimum total Open Interest across target DTE chain
 MAX_ATM_SPREAD_PCT = 0.08    # Max 8% bid-ask spread on ATM strike
+
+def norm_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
+
+def calc_put_delta(S, K, T, r, sigma):
+    if T <= 0 or sigma <= 0 or S <= 0 or K <= 0:
+        return 0.0
+    d1 = (math.log(S / K) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
+    return norm_cdf(d1) - 1.0
 
 def select_target_expiration(expirations):
     today = datetime.now(timezone.utc).date()
@@ -38,9 +50,46 @@ def select_target_expiration(expirations):
             valid_exps.append((abs(dte - 21), dte, exp_str))
     if not valid_exps:
         return None, None
-    # Pick expiration inside 10-30 DTE closest to 21 DTE
     valid_exps.sort(key=lambda x: x[0])
     return valid_exps[0][2], valid_exps[0][1]
+
+def find_target_delta_put(puts, curr_price, dte):
+    T = max(dte, 1) / 365.0
+    best_row = None
+    best_diff = float("inf")
+
+    for _, row in puts.iterrows():
+        strike = float(row.get("strike") or 0)
+        iv = float(row.get("impliedVolatility") or 0)
+        bid = float(row.get("bid") or 0)
+        ask = float(row.get("ask") or 0)
+
+        if strike <= 0 or strike > curr_price * 1.02 or iv <= 0.01 or ask <= 0:
+            continue
+
+        delta = calc_put_delta(curr_price, strike, T, RISK_FREE_RATE, iv)
+        diff = abs(delta - TARGET_DELTA)
+        if diff < best_diff:
+            best_diff = diff
+            mid = (bid + ask) / 2.0 if bid > 0 else ask
+            contract_credit = mid * 100.0
+            collateral = strike * 100.0
+            premium_yield = (mid / strike) * 100.0
+            ann_yield = premium_yield * (365.0 / max(dte, 1))
+            best_row = {
+                "strike": strike,
+                "delta": round(delta, 3),
+                "bid": bid,
+                "ask": ask,
+                "mid": round(mid, 2),
+                "contract_credit": round(contract_credit, 2),
+                "collateral": round(collateral, 2),
+                "iv_pct": round(iv * 100.0, 1),
+                "premium_yield_pct": round(premium_yield, 2),
+                "ann_yield_pct": round(ann_yield, 1),
+                "oi": int(row.get("openInterest") or 0)
+            }
+    return best_row
 
 def get_beaten_down_liquid_stocks():
     candidates = []
@@ -78,14 +127,16 @@ def get_beaten_down_liquid_stocks():
             if total_oi < MIN_OPTION_OI:
                 continue
 
-            puts["dist"] = (puts["strike"] - curr_price).abs()
-            atm_put = puts.sort_values("dist").iloc[0]
+            puts_copy = puts.copy()
+            puts_copy["dist"] = (puts_copy["strike"] - curr_price).abs()
+            atm_put = puts_copy.sort_values("dist").iloc[0]
             bid = float(atm_put["bid"] or 0)
             ask = float(atm_put["ask"] or 0)
             mid = (bid + ask) / 2 if (bid + ask) > 0 else 0
             spread_pct = ((ask - bid) / mid) if mid > 0 else 1.0
 
             if spread_pct <= MAX_ATM_SPREAD_PCT or total_vol >= 2000:
+                delta_put = find_target_delta_put(puts, curr_price, dte)
                 candidates.append({
                     "ticker": ticker,
                     "price": round(curr_price, 2),
@@ -94,7 +145,7 @@ def get_beaten_down_liquid_stocks():
                     "dte": dte,
                     "total_oi": total_oi,
                     "total_vol": total_vol,
-                    "atm_put_bid_ask": f"${bid:.2f} / ${ask:.2f}"
+                    "delta_put": delta_put
                 })
         except Exception:
             continue
@@ -155,9 +206,21 @@ def analyze_with_gemini(candidates_with_news, gemini_key):
     prompt_blocks = []
     for item in candidates_with_news:
         news_text = "\n".join(item["news"]) if item["news"] else "No recent company-specific headlines found."
+        dp = item.get("delta_put")
+        if dp:
+            put_str = (
+                f"~{TARGET_DELTA} Delta Put: ${dp['strike']:.2f} Strike (Delta {dp['delta']}) | "
+                f"Bid/Ask: ${dp['bid']:.2f} / ${dp['ask']:.2f} (Mid ${dp['mid']:.2f} = ${dp['contract_credit']:.2f}/contract) | "
+                f"Premium Yield: {dp['premium_yield_pct']}% ({dp['ann_yield_pct']}% annualized) | "
+                f"IV: {dp['iv_pct']}% | Strike OI: {dp['oi']}"
+            )
+        else:
+            put_str = "~-0.20 Delta Put: Pricing unavailable"
+
         block = (
             f"TICKER: {item['ticker']} | Price: ${item['price']} ({item['pct_change']}%) | "
-            f"Options ({item['exp']}, {item['dte']} DTE): OI={item['total_oi']}, Vol={item['total_vol']}, ATM Put={item['atm_put_bid_ask']}\n"
+            f"Chain ({item['exp']}, {item['dte']} DTE): Total OI={item['total_oi']}, Vol={item['total_vol']}\n"
+            f"{put_str}\n"
             f"RECENT NEWS:\n{news_text}"
         )
         prompt_blocks.append(block)
@@ -166,7 +229,7 @@ def analyze_with_gemini(candidates_with_news, gemini_key):
 
     prompt = f"""
 You are a senior equity & options research analyst screening for cash-secured put / mean-reversion candidates.
-Below are liquid blue-chip stocks down at least 5.0% today along with their 10-30 DTE options liquidity and last 24 hours of news headlines.
+Below are liquid blue-chip stocks down at least 5.0% today along with their 10-30 DTE options liquidity, ~-0.20 delta put pricing, option premium yield, and last 24 hours of news headlines.
 
 YOUR TASK:
 1. Classify why each stock is dropping:
@@ -174,7 +237,8 @@ YOUR TASK:
    - EXTERNAL / SYMPATHY / MACRO (KEEP): Sector-wide selloff, sympathy drop from a competitor's news, interest rate/macro data, broad tariff/geopolitical policy, or no negative company news at all.
 2. Select the TOP 3 stocks dropping strictly due to EXTERNAL / SYMPATHY factors. (If fewer than 3 qualify, return only the ones that truly qualify).
 3. Format the output cleanly in plain text/Markdown for a morning mobile briefing:
-   - Rank #1, #2, #3 with Ticker, Current Price, % Drop, and 10-30 DTE Options Liquidity stats (including Expiration Date & DTE).
+   - Rank #1, #2, #3 with Ticker, Current Price, and % Drop.
+   - ~-0.20 Delta Put Setup & Yield: Show Expiration Date (DTE), Strike Price, Exact Delta, Bid/Ask & Midpoint ($/share and $/contract credit), Option Premium Yield (% return on collateral for the period + Annualized %), Implied Volatility (IV%), and Chain Liquidity (Total OI & Volume).
    - External Catalyst (1-2 sentences explaining the external driver).
    - Fundamental Check (1 sentence confirming why core company fundamentals are unaffected).
 
