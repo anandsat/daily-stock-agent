@@ -163,9 +163,8 @@ def send_email(message):
     msg["From"] = sender
     msg["To"] = recipient
 
-        smtp_host = "smtp" + "." + "gmail" + "." + "com"
+    smtp_host = "smtp" + "." + "gmail" + "." + "com"
     with smtplib.SMTP_SSL(smtp_host, 465) as server:
-
         server.login(sender, app_password)
         server.send_message(msg)
 
