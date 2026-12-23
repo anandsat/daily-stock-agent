@@ -123,6 +123,32 @@ def fetch_recent_news(ticker, finnhub_key):
     except Exception:
         return []
 
+def get_available_gemini_models(client):
+    preferred = [
+        "gemini-3.5-flash-lite",
+        "gemini-helium",
+        "gemini-3.8-flash",
+        "gemini-3.6-flash",
+        "gemini-3.5-flash",
+        "gemini-3.1-flash-lite",
+    ]
+    discovered = []
+    try:
+        for m in client.models.list():
+            name = (m.name or "").replace("models/", "")
+            if name.startswith("gemini-") and not any(
+                skip in name for skip in ["tts", "image", "live", "transcribe", "embedding", "nano-banana", "2.5"]
+            ):
+                discovered.append(name)
+    except Exception:
+        pass
+
+    ordered = []
+    for m in preferred + discovered:
+        if m not in ordered:
+            ordered.append(m)
+    return ordered
+
 def analyze_with_gemini(candidates_with_news, gemini_key):
     client = genai.Client(api_key=gemini_key)
 
@@ -156,18 +182,32 @@ CANDIDATES DATA:
 {joined_data}
 """
 
-    for model_name in ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-pro"]:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt
-            )
-            return response.text
-        except Exception as e:
-            print(f"Model {model_name} busy ({e}), trying fallback...")
-            time.sleep(2)
+    models_to_try = get_available_gemini_models(client)
+    errors = []
 
-    return "All Gemini models were temporarily busy. Raw candidates: " + ", ".join([c["ticker"] for c in candidates_with_news])
+    for model_name in models_to_try:
+        for attempt in range(2):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt
+                )
+                if response.text:
+                    print(f"Report generated using: {model_name}")
+                    return response.text
+            except Exception as e:
+                err_msg = str(e)
+                errors.append(f"{model_name}: {err_msg[:80]}")
+                if "503" in err_msg or "429" in err_msg:
+                    time.sleep(3)
+                    continue
+                break
+
+    return (
+        "All models were unavailable. Raw candidates: "
+        + ", ".join([c["ticker"] for c in candidates_with_news])
+        + "\n\nDebug log:\n" + "\n".join(errors[:5])
+    )
 
 def send_telegram(message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
