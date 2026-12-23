@@ -22,9 +22,25 @@ BLUE_CHIPS = [
 ]
 
 # Screening Thresholds
-MIN_DROP_PCT = -2.0          # Stock must be down at least 2.0%
-MIN_OPTION_OI = 5000         # Minimum total Open Interest across near-term chain
+MIN_DROP_PCT = -5.0          # Stock must be down at least 5.0%
+MIN_DTE = 10                 # Minimum Days to Expiration
+MAX_DTE = 30                 # Maximum Days to Expiration
+MIN_OPTION_OI = 5000         # Minimum total Open Interest across target DTE chain
 MAX_ATM_SPREAD_PCT = 0.08    # Max 8% bid-ask spread on ATM strike
+
+def select_target_expiration(expirations):
+    today = datetime.now(timezone.utc).date()
+    valid_exps = []
+    for exp_str in expirations:
+        exp_date = datetime.strptime(exp_str, "%Y-%m-%d").date()
+        dte = (exp_date - today).days
+        if MIN_DTE <= dte <= MAX_DTE:
+            valid_exps.append((abs(dte - 21), dte, exp_str))
+    if not valid_exps:
+        return None, None
+    # Pick expiration inside 10-30 DTE closest to 21 DTE
+    valid_exps.sort(key=lambda x: x[0])
+    return valid_exps[0][2], valid_exps[0][1]
 
 def get_beaten_down_liquid_stocks():
     candidates = []
@@ -48,7 +64,10 @@ def get_beaten_down_liquid_stocks():
             if not expirations:
                 continue
 
-            target_exp = expirations[1] if len(expirations) > 1 else expirations[0]
+            target_exp, dte = select_target_expiration(expirations)
+            if not target_exp:
+                continue
+
             chain = tk.option_chain(target_exp)
             puts = chain.puts
             calls = chain.calls
@@ -72,6 +91,7 @@ def get_beaten_down_liquid_stocks():
                     "price": round(curr_price, 2),
                     "pct_change": round(pct_change, 2),
                     "exp": target_exp,
+                    "dte": dte,
                     "total_oi": total_oi,
                     "total_vol": total_vol,
                     "atm_put_bid_ask": f"${bid:.2f} / ${ask:.2f}"
@@ -86,7 +106,6 @@ def fetch_recent_news(ticker, finnhub_key):
     now = datetime.now(timezone.utc)
     yesterday = now - timedelta(hours=28)
     url = "https://" + "finnhub" + "." + "io/api/v1/company-news"
-
     params = {
         "symbol": ticker,
         "from": yesterday.strftime("%Y-%m-%d"),
@@ -112,7 +131,7 @@ def analyze_with_gemini(candidates_with_news, gemini_key):
         news_text = "\n".join(item["news"]) if item["news"] else "No recent company-specific headlines found."
         block = (
             f"TICKER: {item['ticker']} | Price: ${item['price']} ({item['pct_change']}%) | "
-            f"Options ({item['exp']}): OI={item['total_oi']}, Vol={item['total_vol']}, ATM Put={item['atm_put_bid_ask']}\n"
+            f"Options ({item['exp']}, {item['dte']} DTE): OI={item['total_oi']}, Vol={item['total_vol']}, ATM Put={item['atm_put_bid_ask']}\n"
             f"RECENT NEWS:\n{news_text}"
         )
         prompt_blocks.append(block)
@@ -121,7 +140,7 @@ def analyze_with_gemini(candidates_with_news, gemini_key):
 
     prompt = f"""
 You are a senior equity & options research analyst screening for cash-secured put / mean-reversion candidates.
-Below are liquid blue-chip stocks down today along with their last 24 hours of news headlines.
+Below are liquid blue-chip stocks down at least 5.0% today along with their 10-30 DTE options liquidity and last 24 hours of news headlines.
 
 YOUR TASK:
 1. Classify why each stock is dropping:
@@ -129,7 +148,7 @@ YOUR TASK:
    - EXTERNAL / SYMPATHY / MACRO (KEEP): Sector-wide selloff, sympathy drop from a competitor's news, interest rate/macro data, broad tariff/geopolitical policy, or no negative company news at all.
 2. Select the TOP 3 stocks dropping strictly due to EXTERNAL / SYMPATHY factors. (If fewer than 3 qualify, return only the ones that truly qualify).
 3. Format the output cleanly in plain text/Markdown for a morning mobile briefing:
-   - Rank #1, #2, #3 with Ticker, Current Price, % Drop, and Options Liquidity stats.
+   - Rank #1, #2, #3 with Ticker, Current Price, % Drop, and 10-30 DTE Options Liquidity stats (including Expiration Date & DTE).
    - External Catalyst (1-2 sentences explaining the external driver).
    - Fundamental Check (1 sentence confirming why core company fundamentals are unaffected).
 
@@ -137,18 +156,25 @@ CANDIDATES DATA:
 {joined_data}
 """
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt
-    )
-    return response.text
+    for model_name in ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-2.5-pro"]:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt
+            )
+            return response.text
+        except Exception as e:
+            print(f"Model {model_name} busy ({e}), trying fallback...")
+            time.sleep(2)
+
+    return "All Gemini models were temporarily busy. Raw candidates: " + ", ".join([c["ticker"] for c in candidates_with_news])
 
 def send_telegram(message):
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     if not token or not chat_id:
         return
-    url = f"https://telegram.org{token}/sendMessage"
+    url = "https://" + "api.telegram.org" + f"/bot{token}/sendMessage"
     requests.post(url, json={"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}, timeout=10)
 
 def send_email(message):
@@ -174,7 +200,7 @@ def main():
 
     candidates = get_beaten_down_liquid_stocks()
     if not candidates:
-        report = "No blue-chip stocks met the >=2.0% drop and options liquidity criteria today."
+        report = "No blue-chip stocks met the >=5.0% drop and 10-30 DTE options liquidity criteria today."
     else:
         print(f"Found {len(candidates)} beaten-down liquid candidates: {[c['ticker'] for c in candidates]}")
         for c in candidates:
