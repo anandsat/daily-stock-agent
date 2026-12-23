@@ -154,7 +154,7 @@ def send_telegram(message):
 def send_email(message):
     sender = os.environ.get("GMAIL_ADDRESS")
     app_password = os.environ.get("GMAIL_APP_PASSWORD")
-    recipient = os.environ.get("RECIPIENT_EMAIL", sender)
+    recipient = os.environ.get("RECIPIENT_EMAIL") or sender
     if not sender or not app_password:
         return
 
