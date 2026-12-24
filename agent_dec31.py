@@ -24,7 +24,7 @@ BLUE_CHIPS = [
 
 # Screening Thresholds for Dec 31, 2026 Expiry
 TARGET_EXPIRATION = "2026-12-31"
-MIN_DROP_PCT = -5.0          # Stock must be down at least 5.0%
+MIN_DROP_PCT = -2.0          # Stock must be down at least 2.0%
 TARGET_DELTA = -0.20         # Target Put Delta (~ -0.20)
 RISK_FREE_RATE = 0.0425      # ~4.25% annualized risk-free rate for Black-Scholes
 MIN_OPTION_OI = 5000         # Minimum total Open Interest across Dec 31 chain
