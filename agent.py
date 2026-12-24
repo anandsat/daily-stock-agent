@@ -304,7 +304,7 @@ def main():
 
     candidates = get_beaten_down_liquid_stocks()
     if not candidates:
-        report = "No blue-chip stocks met the >=5.0% drop and 10-30 DTE options liquidity criteria today."
+        report = "No blue-chip stocks met the >=3.0% drop and 10-30 DTE options liquidity criteria today."
     else:
         print(f"Found {len(candidates)} beaten-down liquid candidates: {[c['ticker'] for c in candidates]}")
         for c in candidates:
