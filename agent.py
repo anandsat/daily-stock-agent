@@ -23,7 +23,7 @@ BLUE_CHIPS = [
 ]
 
 # Screening Thresholds
-MIN_DROP_PCT = -5.0          # Stock must be down at least 5.0%
+MIN_DROP_PCT = -3.0          # Stock must be down at least 3.0%
 MIN_DTE = 10                 # Minimum Days to Expiration
 MAX_DTE = 30                 # Maximum Days to Expiration
 TARGET_DELTA = -0.20         # Target Put Delta (~ -0.20)
